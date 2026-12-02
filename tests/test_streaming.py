@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
+from kafka.sasl.oauth import AbstractTokenProvider
 
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import SparkSession
@@ -18,6 +19,11 @@ from pyspark.sql.types import (
 )
 
 from kafka_stream import consumer, producer
+from kafka_stream.kafka_auth import (
+    MSKIAMTokenProvider,
+    kafka_python_producer_options,
+    spark_kafka_options,
+)
 from ml_model.model_utils import get_classifier, transform_model
 from ml_model.train import FEATURE_COLUMNS, train_random_forest
 
@@ -33,6 +39,9 @@ class ConsumerCLITests(unittest.TestCase):
         self.assertEqual(args.run_dir.resolve(), Path(directory).resolve())
         self.assertEqual(args.topic, "fraud-transactions")
         self.assertEqual(args.bootstrap_servers, "localhost:9092")
+        self.assertEqual(args.kafka_auth, "plaintext")
+        self.assertIsNone(args.aws_region)
+        self.assertEqual(spark_kafka_options(args.kafka_auth), {})
         self.assertEqual(args.master, "local[2]")
         self.assertEqual(args.starting_offsets, "earliest")
         self.assertEqual(args.trigger_seconds, 2.0)
@@ -49,12 +58,22 @@ class ConsumerCLITests(unittest.TestCase):
                 "--bootstrap-servers", "broker:9092", "--master", "local[4]",
                 "--output-dir", str(output), "--starting-offsets", "latest",
                 "--trigger-seconds", "0.25", "--max-offsets-per-trigger", "25",
-                "--available-now",
+                "--kafka-auth", "msk-iam", "--aws-region", "us-east-2", "--available-now",
             ])
         self.assertEqual(args.output_dir.resolve(), output.resolve())
         self.assertEqual(args.topic, "experiment-2")
         self.assertEqual(args.master, "local[4]")
         self.assertEqual(args.bootstrap_servers, "broker:9092")
+        self.assertEqual(args.kafka_auth, "msk-iam")
+        self.assertEqual(args.aws_region, "us-east-2")
+        self.assertEqual(spark_kafka_options(args.kafka_auth), {
+            "kafka.security.protocol": "SASL_SSL",
+            "kafka.sasl.mechanism": "AWS_MSK_IAM",
+            "kafka.sasl.jaas.config": "software.amazon.msk.auth.iam.IAMLoginModule required;",
+            "kafka.sasl.client.callback.handler.class": (
+                "software.amazon.msk.auth.iam.IAMClientCallbackHandler"
+            ),
+        })
         self.assertEqual(args.starting_offsets, "latest")
         self.assertEqual(args.trigger_seconds, 0.25)
         self.assertEqual(args.max_offsets_per_trigger, 25)
@@ -72,6 +91,17 @@ class ConsumerCLITests(unittest.TestCase):
                 with self.subTest(option=option, value=value):
                     with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                         consumer.parse_args(["--run-dir", directory, option, value])
+
+    def test_msk_iam_requires_region_and_plaintext_rejects_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            invalid = [
+                ["--kafka-auth", "msk-iam"],
+                ["--aws-region", "us-east-2"],
+            ]
+            for options in invalid:
+                with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    consumer.parse_args(["--run-dir", directory, *options])
 
     def test_invalid_threshold_is_rejected_before_spark_operations(self):
         for threshold in (float("nan"), float("inf"), -0.1, 1.1):
@@ -141,6 +171,54 @@ class ConsumerCheckpointTests(unittest.TestCase):
 
 
 class ProducerDeliveryTests(unittest.TestCase):
+    def test_cli_builds_plaintext_and_msk_iam_authentication(self):
+        local_args = producer.parse_args(["--run-dir", "example-run"])
+        self.assertEqual(local_args.kafka_auth, "plaintext")
+        self.assertIsNone(local_args.aws_region)
+        self.assertEqual(
+            kafka_python_producer_options(
+                local_args.kafka_auth,
+                local_args.aws_region,
+            ),
+            {},
+        )
+
+        msk_args = producer.parse_args([
+            "--run-dir", "example-run",
+            "--kafka-auth", "msk-iam",
+            "--aws-region", "us-east-2",
+        ])
+        options = kafka_python_producer_options(
+            msk_args.kafka_auth,
+            msk_args.aws_region,
+        )
+
+        self.assertEqual(options["security_protocol"], "SASL_SSL")
+        self.assertEqual(options["sasl_mechanism"], "OAUTHBEARER")
+        self.assertIsInstance(
+            options["sasl_oauth_token_provider"],
+            MSKIAMTokenProvider,
+        )
+        self.assertIsInstance(
+            options["sasl_oauth_token_provider"],
+            AbstractTokenProvider,
+        )
+        self.assertEqual(
+            options["sasl_oauth_token_provider"].aws_region,
+            "us-east-2",
+        )
+
+    def test_cli_rejects_incomplete_authentication_settings(self):
+        invalid_options = (
+            ["--kafka-auth", "msk-iam"],
+            ["--aws-region", "us-east-2"],
+        )
+        for options in invalid_options:
+            with self.subTest(options=options), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                producer.parse_args(["--run-dir", "example-run", *options])
+
     def test_event_timestamp_does_not_replace_ml_time_or_mutate_source_row(self):
         row = {"Time": 125, "V1": 0.25, "Amount": 19, "Class": 0}
         original = dict(row)

@@ -21,6 +21,9 @@ from ml_model.model_utils import (
 )
 from ml_model.train import FEATURE_COLUMNS, write_json
 from ml_model.tune_threshold import load_selected_threshold
+from kafka_stream.kafka_auth import (
+    add_auth_arguments, configure_spark_kafka_reader, validate_auth_arguments,
+)
 
 
 def parse_args(argv=None):
@@ -28,6 +31,7 @@ def parse_args(argv=None):
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--bootstrap-servers", default="localhost:9092")
     parser.add_argument("--topic", default="fraud-transactions")
+    add_auth_arguments(parser)
     parser.add_argument("--master", default="local[2]")
     parser.add_argument("--output-dir", type=Path,
                         help="Local results directory; reuse it to resume the same stream")
@@ -46,6 +50,7 @@ def parse_args(argv=None):
         parser.error("--topic must be a single valid Kafka topic name")
     if not args.bootstrap_servers.strip():
         parser.error("--bootstrap-servers cannot be empty")
+    validate_auth_arguments(parser, args)
     args.run_dir = args.run_dir.resolve()
     args.output_dir = (args.output_dir or PROJECT_ROOT / "kafka_stream" / "runtime" / args.topic).resolve()
     return args
@@ -161,17 +166,19 @@ def main():
         classifier = get_classifier(model)
         threshold = load_selected_threshold(threshold_path, classifier.uid, feature_columns)
         prepare_output(args.output_dir, {
-            "schema_version": 1, "bootstrap_servers": args.bootstrap_servers,
+            "schema_version": 2, "bootstrap_servers": args.bootstrap_servers,
             "topic": args.topic, "run_dir": str(args.run_dir), "model_uid": classifier.uid,
             "feature_columns": feature_columns, "threshold": threshold,
-            "output_dir": str(args.output_dir),
+            "output_dir": str(args.output_dir), "kafka_auth": args.kafka_auth,
+            "aws_region": args.aws_region,
         })
-        kafka_data = (spark.readStream.format("kafka")
-                      .option("kafka.bootstrap.servers", args.bootstrap_servers)
-                      .option("subscribe", args.topic)
-                      .option("startingOffsets", args.starting_offsets)
-                      .option("failOnDataLoss", "true")
-                      .option("maxOffsetsPerTrigger", args.max_offsets_per_trigger).load())
+        kafka_reader = (spark.readStream.format("kafka")
+                        .option("kafka.bootstrap.servers", args.bootstrap_servers)
+                        .option("subscribe", args.topic)
+                        .option("startingOffsets", args.starting_offsets)
+                        .option("failOnDataLoss", "true")
+                        .option("maxOffsetsPerTrigger", args.max_offsets_per_trigger))
+        kafka_data = configure_spark_kafka_reader(kafka_reader, args.kafka_auth).load()
         output = score_events(parse_events(kafka_data, feature_columns), model, feature_columns, threshold)
         writer = (output.writeStream.format("json").outputMode("append")
                   .option("path", str(args.output_dir / "predictions"))
@@ -182,7 +189,7 @@ def main():
         query = writer.start()
         print(f"Model: {args.run_dir / 'model'}", flush=True)
         print(f"Threshold: {threshold:.12g}; master: {spark.sparkContext.master}", flush=True)
-        print(f"Kafka: {args.bootstrap_servers}; topic: {args.topic}", flush=True)
+        print(f"Kafka: {args.bootstrap_servers}; topic: {args.topic}; auth: {args.kafka_auth}", flush=True)
         print(f"Results: {args.output_dir / 'predictions'}", flush=True)
         print("Consumer started. Ctrl+C stops it; the same output directory resumes its checkpoint.", flush=True)
         seen_batch = -1

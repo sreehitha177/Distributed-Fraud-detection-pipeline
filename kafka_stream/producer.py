@@ -18,6 +18,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if not __package__:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from kafka_stream.kafka_auth import (
+    add_auth_arguments,
+    kafka_python_producer_options,
+    validate_auth_arguments,
+)
+
 from ml_model.model_utils import load_run_manifest
 from ml_model.train import validate_data
 
@@ -33,6 +39,7 @@ def parse_args(argv=None):
     parser.add_argument("--bootstrap-servers", default="localhost:9092",
                         help="Comma-separated Kafka broker addresses")
     parser.add_argument("--topic", default="fraud-transactions")
+    add_auth_arguments(parser)
     parser.add_argument("--master", default="local[2]", help="Spark master used only to load the test data")
     parser.add_argument("--rate", type=float, default=20.0, help="Requested transactions per second")
     parser.add_argument("--count", type=int, default=50, help="Number of transactions to send")
@@ -40,6 +47,7 @@ def parse_args(argv=None):
     parser.add_argument("--sequential", action="store_true",
                         help="Send the first count rows in the loaded order, without replacement")
     args = parser.parse_args(argv)
+    validate_auth_arguments(parser, args)
     if not math.isfinite(args.rate) or args.rate <= 0:
         parser.error("--rate must be finite and greater than 0")
     if args.count <= 0:
@@ -153,12 +161,18 @@ def main():
         spark.stop()
 
     validate_send_request(transactions, args.rate, args.count, args.sequential)
+
+    auth_options = kafka_python_producer_options(
+        args.kafka_auth,
+        args.aws_region,
+    )
     producer = KafkaProducer(
         bootstrap_servers=args.bootstrap_servers,
         value_serializer=lambda value: json.dumps(value, allow_nan=False).encode("utf-8"),
         acks="all",
         retries=3,
         max_in_flight_requests_per_connection=1,
+        **auth_options,
     )
     try:
         send_transactions(

@@ -8,6 +8,50 @@
   Homebrew Kafka 4.3.1. Kafka 4.x runs with KRaft; see the
   [official Kafka quickstart](https://kafka.apache.org/quickstart/).
 
+## Docker image
+
+Build one application image that can run the consumer, producer, training, or
+evaluation entry point:
+
+```sh
+docker build -t fraud-detection-pipeline:local .
+docker run --rm fraud-detection-pipeline:local help
+```
+
+Java 17, PySpark, the Python dependencies, and Spark's Kafka connector are
+included in the image. Local datasets, saved model runs, and streaming output
+are deliberately excluded from the build context; mount only the artifacts a
+job needs. For example, with a Kafka broker named `kafka` on the Docker network
+`fraud-net`:
+
+```sh
+docker run --rm --network fraud-net \
+  --mount type=bind,src="$PWD/ml_model/runs",dst=/models,readonly \
+  --mount type=volume,src=fraud-results,dst=/data \
+  fraud-detection-pipeline:local consumer \
+  --run-dir /models/20260917T175051Z_c44c05c3 \
+  --bootstrap-servers kafka:9092 \
+  --topic fraud-transactions \
+  --output-dir /data/fraud-transactions
+```
+
+Send transactions from the same saved run and network:
+
+```sh
+docker run --rm --network fraud-net \
+  --mount type=bind,src="$PWD/ml_model/runs",dst=/models,readonly \
+  fraud-detection-pipeline:local producer \
+  --run-dir /models/20260917T175051Z_c44c05c3 \
+  --bootstrap-servers kafka:9092 \
+  --topic fraud-transactions --count 50 --rate 20
+```
+
+The Kafka broker must advertise an address reachable from inside the container.
+For a broker in the same Docker network, use its container/service name rather
+than `localhost`; inside the application container, `localhost` refers to that
+application container itself. The project-local broker script is intended for
+non-containerized development and advertises `127.0.0.1`.
+
 ## Local streaming setup
 
 Run commands from the repository root. Create the project environment once,
@@ -112,6 +156,83 @@ new independent model evaluation.
 Consumer logs report micro-batch input counts, processed rows per second, and
 trigger duration. `BatchTimestamp` is the batch start time, so subtracting the
 send time from it does not measure completed end-to-end prediction latency.
+
+### Measure latency and throughput
+
+Keep the local Kafka broker running, then run one self-contained benchmark from
+another terminal:
+
+```sh
+source .venv/bin/activate
+export PYSPARK_PYTHON="$PWD/.venv/bin/python"
+spark-submit \
+  --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.4 \
+  kafka_stream/benchmark.py \
+  --run-dir ml_model/runs/20260917T175051Z_c44c05c3 \
+  --count 1000 --rate 100 \
+  --partitions 1 --cores 2 --trigger-seconds 2
+```
+
+Each invocation creates a fresh Kafka topic and a new directory under
+`kafka_stream/runtime/benchmarks/`, preventing old offsets or predictions from
+changing the measurement. The temporary topic is deleted after the run; pass
+`--keep-topic` only when its Kafka records are needed for debugging. The
+`benchmark.json` file records the complete configuration, producer result,
+per-batch measurements, and summary.
+
+- **Producer actual rate** is the acknowledged Kafka send rate.
+- **Processing throughput** counts transactions per second while Spark is
+  actively scoring and writing prediction files. It excludes time waiting for
+  the next micro-batch trigger.
+- **End-to-end throughput** covers the interval from the first transaction's
+  send timestamp until the final prediction batch has been written.
+- **End-to-end latency** covers each transaction's producer timestamp through
+  completion of its local JSON prediction write. Compare P50, P95, and P99;
+  P95 is the latency met by 95% of transactions.
+
+For fair comparisons, keep the model, event count, producer rate, trigger, and
+all other settings fixed while changing one parameter such as `--partitions` or
+`--cores`. The benchmark measures this local machine and local JSON sink; its
+numbers do not represent a multi-machine deployment.
+
+### Run a benchmark sweep
+
+Run the full Kafka/Spark parameter grid with one command:
+
+```sh
+bash kafka_stream/run_benchmark_sweep.sh
+```
+
+The script starts the project Kafka broker when needed, runs every configuration
+sequentially, creates a separate topic and output directory for each run, and
+stops only the broker that it started. If Kafka is already running on
+`127.0.0.1:9092`, the script uses it and leaves it running.
+
+The default sweep tests 54 configurations: producer rates `100 250 400`, topic
+partition counts `1 2 4`, Spark core counts `1 2 4`, and trigger intervals
+`0.5 2`, with 5,000 events per configuration. Start with this smaller check:
+
+```sh
+RATES="100 250" PARTITIONS="1" CORES="2" TRIGGERS="0.5 2" COUNT=1000 \
+  bash kafka_stream/run_benchmark_sweep.sh
+```
+
+After the small check succeeds, repeat each full configuration three times for
+a more stable comparison:
+
+```sh
+COUNT=5000 REPEATS=3 bash kafka_stream/run_benchmark_sweep.sh
+```
+
+Each sweep writes `summary.md` and `summary.csv` under a new directory in
+`kafka_stream/runtime/benchmark_sweeps/`. The table ranks configurations within
+each requested rate, marks the lowest-P95 configuration that kept up as `Best`,
+and uses medians when `REPEATS` is greater than one. `Keeps up` means all planned
+repeats and events finished without rejection and active processing throughput
+met the observed producer rate. End-to-end throughput still includes Spark
+startup and the final batch drain, so short runs can report a lower value even
+when processing has enough capacity. Individual JSON reports and logs remain in
+the sweep directory for investigation.
 
 For example, in a PySpark session:
 

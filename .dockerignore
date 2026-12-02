@@ -1,0 +1,30 @@
+.git
+.github
+.idea
+.venv
+venv
+__pycache__
+*.py[cod]
+*.log
+*.tmp
+.DS_Store
+.env
+.env.*
+
+# Local data and generated artifacts are mounted when a container needs them.
+532_project.ipynb
+ml_model/creditcard.csv
+ml_model/*.csv/
+ml_model/*.parquet/
+ml_model/balanced_*/
+ml_model/testdata*/
+ml_model/validationdata*/
+ml_model/trained_model*/
+ml_model/threshold_v*.json
+ml_model/threshold_metrics_v*.csv
+ml_model/old model/
+kafka_stream/runtime/
+
+ml_model/runs/*
+!ml_model/runs/20260917T175051Z_c44c05c3/
+!ml_model/runs/20260917T175051Z_c44c05c3/**
